@@ -1,0 +1,6 @@
+{
+  "name": "SyncView Lab",
+  "description": "Local client-side movie and reaction video synchronizer with piecewise anchor mapping, hold/skip detection, and burned-in timestamp OCR.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
