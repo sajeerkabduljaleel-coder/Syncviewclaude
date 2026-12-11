@@ -54,6 +54,7 @@ export interface OcrReading {
   flagged: boolean;
   flagReason: string | null;
   included: boolean;
+  isSkipEdge?: boolean;
 }
 
 const HOLD_MOVIE_EPSILON = 0.05;
@@ -186,10 +187,26 @@ export function mapReactionToMovie(reactionTime: number, rawAnchors: Anchor[]): 
           rate: 0,
         };
       }
+      if (seg.type === 'skip') {
+        if (dt <= TIME_EPSILON || t >= seg.endReaction - TIME_EPSILON) {
+          return {
+            movieTime: Math.max(0, seg.endMovie),
+            mode: 'skip',
+            segmentIndex: i,
+            rate: 1,
+          };
+        }
+        return {
+          movieTime: Math.max(0, seg.startMovie + (t - seg.startReaction)),
+          mode: 'skip',
+          segmentIndex: i,
+          rate: 1,
+        };
+      }
       if (dt <= TIME_EPSILON) {
         return {
           movieTime: seg.endMovie,
-          mode: seg.type === 'skip' ? 'skip' : 'playing',
+          mode: 'playing',
           segmentIndex: i,
           rate: seg.rate,
         };
@@ -198,7 +215,7 @@ export function mapReactionToMovie(reactionTime: number, rawAnchors: Anchor[]): 
       const movieTime = seg.startMovie + frac * (seg.endMovie - seg.startMovie);
       return {
         movieTime: Math.max(0, movieTime),
-        mode: seg.type === 'skip' ? 'skip' : 'playing',
+        mode: 'playing',
         segmentIndex: i,
         rate: seg.rate,
       };
@@ -280,25 +297,27 @@ export function computeSyncAction(
   currentMovieTime: number,
   anchors: Anchor[],
   config: SyncConfig = DEFAULT_SYNC_CONFIG,
+  offsetSec = 0,
 ): SyncAction {
   const mapped = mapReactionToMovie(reactionTime, anchors);
-  const driftSec = mapped.movieTime - currentMovieTime;
+  const targetMovieTime = Math.max(0, mapped.movieTime + offsetSec);
+  const driftSec = targetMovieTime - currentMovieTime;
   const absDrift = Math.abs(driftSec);
 
   if (mapped.mode === 'hold') {
     return {
       kind: 'hold',
-      targetMovieTime: mapped.movieTime,
+      targetMovieTime,
       driftSec,
       playbackRate: 1,
       mode: 'hold',
     };
   }
 
-  if (mapped.mode === 'skip' || absDrift > config.hardSeekSec) {
+  if (absDrift > config.hardSeekSec) {
     return {
       kind: 'seek',
-      targetMovieTime: mapped.movieTime,
+      targetMovieTime,
       driftSec,
       playbackRate: 1,
       mode: mapped.mode,
@@ -310,19 +329,19 @@ export function computeSyncAction(
     const nudgeRate = driftSec > 0 ? baseRate + config.nudgeDelta : baseRate - config.nudgeDelta;
     return {
       kind: 'nudge',
-      targetMovieTime: mapped.movieTime,
+      targetMovieTime,
       driftSec,
       playbackRate: Math.max(0.5, Math.min(1.5, Number(nudgeRate.toFixed(3)))),
-      mode: 'playing',
+      mode: mapped.mode,
     };
   }
 
   return {
     kind: 'noop',
-    targetMovieTime: mapped.movieTime,
+    targetMovieTime,
     driftSec,
     playbackRate: 1,
-    mode: 'playing',
+    mode: mapped.mode,
   };
 }
 
@@ -389,6 +408,18 @@ export function extractTimestampFromOcr(rawText: string): number | null {
   return null;
 }
 
+function isOneToOneConsistent(
+  a: { reactionTime: number; parsedMovieTime: number | null },
+  b: { reactionTime: number; parsedMovieTime: number | null },
+  toleranceSec = 1.5,
+): boolean {
+  if (a.parsedMovieTime === null || b.parsedMovieTime === null) return false;
+  const dt = b.reactionTime - a.reactionTime;
+  if (dt <= 0) return false;
+  const dm = b.parsedMovieTime - a.parsedMovieTime;
+  return Math.abs(dm - dt) <= toleranceSec;
+}
+
 export function analyzeOcrReadings(
   rawReadings: Array<{
     id: string;
@@ -403,9 +434,33 @@ export function analyzeOcrReadings(
   const result: OcrReading[] = [];
   let prevGood: { reactionTime: number; movieTime: number } | null = null;
 
-  for (const r of rawReadings) {
+  const nextValidAfter = (startIdx: number) => {
+    const found: Array<{
+      index: number;
+      reactionTime: number;
+      parsedMovieTime: number;
+      confidence: number;
+    }> = [];
+    for (let k = startIdx + 1; k < rawReadings.length && found.length < 2; k++) {
+      const cand = rawReadings[k];
+      if (cand.parsedMovieTime !== null && cand.confidence >= lowConfidenceThreshold) {
+        found.push({
+          index: k,
+          reactionTime: cand.reactionTime,
+          parsedMovieTime: cand.parsedMovieTime,
+          confidence: cand.confidence,
+        });
+      }
+    }
+    return found;
+  };
+
+  for (let i = 0; i < rawReadings.length; i++) {
+    const r = rawReadings[i];
     let flagged = false;
     let flagReason: string | null = null;
+    let isSkipEdge = false;
+    let jumpOrBackwards = false;
 
     if (r.parsedMovieTime === null) {
       flagged = true;
@@ -421,6 +476,7 @@ export function analyzeOcrReadings(
 
       if (dm < -0.5) {
         flagged = true;
+        jumpOrBackwards = true;
         flagReason = flagReason
           ? `${flagReason}; went backwards`
           : 'Timestamp went backwards';
@@ -428,8 +484,30 @@ export function analyzeOcrReadings(
         const expectedMax = Math.max(dt * 2.5, intervalSec * 2.5, 12);
         if (dm > expectedMax) {
           flagged = true;
+          jumpOrBackwards = true;
           flagReason = flagReason ? `${flagReason}; large jump` : 'Unexpected jump';
         }
+      }
+    }
+
+    // Look ahead on backwards / large jump: if the next 2+ readings form a consistent 1:1 run
+    // with this reading, accept it as a legitimate skip baseline instead of flagging everything after it.
+    if (
+      jumpOrBackwards &&
+      r.parsedMovieTime !== null &&
+      r.confidence >= lowConfidenceThreshold
+    ) {
+      const lookahead = nextValidAfter(i);
+      const consistentNewBaseline =
+        lookahead.length >= 2
+          ? isOneToOneConsistent(r, lookahead[0]) &&
+            isOneToOneConsistent(lookahead[0], lookahead[1])
+          : lookahead.length === 1 && isOneToOneConsistent(r, lookahead[0]);
+
+      if (consistentNewBaseline) {
+        flagged = false;
+        isSkipEdge = true;
+        flagReason = 'Skip detected';
       }
     }
 
@@ -447,6 +525,7 @@ export function analyzeOcrReadings(
       flagged,
       flagReason,
       included,
+      isSkipEdge,
     });
   }
 
@@ -460,6 +539,7 @@ export function readingsToAnchors(readings: OcrReading[]): Anchor[] {
     .map((r) => ({
       reactionTime: Number(r.reactionTime.toFixed(2)),
       movieTime: Number((r.parsedMovieTime as number).toFixed(2)),
+      isSkipEdge: Boolean(r.isSkipEdge),
     }));
 
   if (valid.length === 0) return [];
@@ -468,13 +548,19 @@ export function readingsToAnchors(readings: OcrReading[]): Anchor[] {
   }
 
   // Step 1: Collapse consecutive identical movie timestamps into [start, end] hold boundary points
-  const collapsed: Array<{ reactionTime: number; movieTime: number; isHoldEdge: boolean }> = [];
+  const collapsed: Array<{
+    reactionTime: number;
+    movieTime: number;
+    isHoldEdge: boolean;
+    isSkipEdge: boolean;
+  }> = [];
   let i = 0;
   while (i < valid.length) {
     let j = i;
     while (
       j + 1 < valid.length &&
-      Math.abs(valid[j + 1].movieTime - valid[i].movieTime) <= HOLD_MOVIE_EPSILON
+      Math.abs(valid[j + 1].movieTime - valid[i].movieTime) <= HOLD_MOVIE_EPSILON &&
+      !valid[j + 1].isSkipEdge
     ) {
       j++;
     }
@@ -483,23 +569,27 @@ export function readingsToAnchors(readings: OcrReading[]): Anchor[] {
         reactionTime: valid[i].reactionTime,
         movieTime: valid[i].movieTime,
         isHoldEdge: true,
+        isSkipEdge: valid[i].isSkipEdge,
       });
       collapsed.push({
         reactionTime: valid[j].reactionTime,
         movieTime: valid[j].movieTime,
         isHoldEdge: true,
+        isSkipEdge: false,
       });
     } else {
       collapsed.push({
         reactionTime: valid[i].reactionTime,
         movieTime: valid[i].movieTime,
         isHoldEdge: false,
+        isSkipEdge: valid[i].isSkipEdge,
       });
     }
     i = j + 1;
   }
 
-  // Step 2: Keep first, last, all hold edges, and any point whose linear offset deviates > 0.8s
+  // Step 2: Keep first, last, all hold edges, skip boundaries (before + at skip),
+  // and any point whose linear offset deviates > 0.3s
   const anchors: Anchor[] = [];
   const pushAnchor = (pt: { reactionTime: number; movieTime: number }) => {
     const prev = anchors[anchors.length - 1];
@@ -521,13 +611,14 @@ export function readingsToAnchors(readings: OcrReading[]): Anchor[] {
 
   for (let k = 1; k < collapsed.length - 1; k++) {
     const curr = collapsed[k];
-    if (curr.isHoldEdge) {
+    const next = collapsed[k + 1];
+
+    if (curr.isHoldEdge || curr.isSkipEdge || next.isSkipEdge) {
       pushAnchor(curr);
       continue;
     }
 
     const prev = anchors[anchors.length - 1];
-    const next = collapsed[k + 1];
     const dtPrev = curr.reactionTime - prev.reactionTime;
     const predictedFromPrev = prev.movieTime + dtPrev;
     const offsetDrift = Math.abs(curr.movieTime - predictedFromPrev);
@@ -537,13 +628,47 @@ export function readingsToAnchors(readings: OcrReading[]): Anchor[] {
     const dmNext = next.movieTime - curr.movieTime;
     const nextIsJump = dtNext > 0 && Math.abs(dmNext - dtNext) > 1.2;
 
-    if (offsetDrift > 0.8 || nextIsJump) {
+    if (offsetDrift > 0.3 || nextIsJump) {
       pushAnchor(curr);
     }
   }
 
   pushAnchor(collapsed[collapsed.length - 1]);
   return anchors;
+}
+
+export function findSecondTickTransition(
+  samples: Array<{ reactionTime: number; movieTime: number | null }>,
+  anchorReactionTime: number,
+): { reactionTime: number; movieTime: number } | null {
+  const valid = samples
+    .filter(
+      (s): s is { reactionTime: number; movieTime: number } =>
+        s.movieTime !== null && Number.isFinite(s.movieTime),
+    )
+    .sort((a, b) => a.reactionTime - b.reactionTime);
+
+  let best: { reactionTime: number; movieTime: number; dist: number } | null = null;
+
+  for (let i = 1; i < valid.length; i++) {
+    const prev = valid[i - 1];
+    const curr = valid[i];
+    const dm = curr.movieTime - prev.movieTime;
+    const dt = curr.reactionTime - prev.reactionTime;
+
+    if (Math.abs(dm - 1) <= 0.05 && dt > 0 && dt <= 0.35) {
+      const dist = Math.abs(curr.reactionTime - anchorReactionTime);
+      if (!best || dist < best.dist) {
+        best = {
+          reactionTime: Number(curr.reactionTime.toFixed(2)),
+          movieTime: Math.round(curr.movieTime),
+          dist,
+        };
+      }
+    }
+  }
+
+  return best ? { reactionTime: best.reactionTime, movieTime: best.movieTime } : null;
 }
 
 export function isRiskyContainer(filename: string): boolean {

@@ -14,29 +14,44 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-function loadSavedAnchors(key: string): Anchor[] {
+interface SavedPairData {
+  anchors: Anchor[];
+  offsetSec: number;
+}
+
+function loadSavedPairData(key: string): SavedPairData {
   try {
     const raw = window.localStorage.getItem(key);
-    if (!raw) return [];
+    if (!raw) return { anchors: [], offsetSec: 0 };
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return sortAnchors(
-      parsed.filter(
-        (a): a is Anchor =>
-          a &&
-          typeof a.id === 'string' &&
-          typeof a.reactionTime === 'number' &&
-          typeof a.movieTime === 'number',
+    const rawList = Array.isArray(parsed) ? parsed : parsed?.anchors;
+    const offsetSec =
+      !Array.isArray(parsed) &&
+      typeof parsed?.offsetSec === 'number' &&
+      Number.isFinite(parsed.offsetSec)
+        ? Number(parsed.offsetSec.toFixed(2))
+        : 0;
+    if (!Array.isArray(rawList)) return { anchors: [], offsetSec };
+    return {
+      anchors: sortAnchors(
+        rawList.filter(
+          (a): a is Anchor =>
+            a &&
+            typeof a.id === 'string' &&
+            typeof a.reactionTime === 'number' &&
+            typeof a.movieTime === 'number',
+        ),
       ),
-    );
+      offsetSec,
+    };
   } catch {
-    return [];
+    return { anchors: [], offsetSec: 0 };
   }
 }
 
-function saveAnchors(key: string, anchors: Anchor[]): void {
+function savePairData(key: string, anchors: Anchor[], offsetSec: number): void {
   try {
-    window.localStorage.setItem(key, JSON.stringify(anchors));
+    window.localStorage.setItem(key, JSON.stringify({ anchors, offsetSec }));
   } catch {
     // Ignore quota or storage restriction errors
   }
@@ -51,6 +66,7 @@ export default function App() {
   const [inWorkspace, setInWorkspace] = useState(false);
   const [layout, setLayout] = useState<LayoutMode>('side-by-side');
   const [anchors, setAnchors] = useState<Anchor[]>([]);
+  const [offsetSec, setOffsetSec] = useState(0);
 
   // Manage object URLs cleanly
   useEffect(() => {
@@ -78,20 +94,31 @@ export default function App() {
     return getPairStorageKey(movieFile, reactionFile);
   }, [movieFile, reactionFile]);
 
-  // Load saved anchors when file pair changes
+  // Load saved anchors and offset when file pair changes
   useEffect(() => {
     if (!storageKey) {
       setAnchors([]);
+      setOffsetSec(0);
       return;
     }
-    setAnchors(loadSavedAnchors(storageKey));
+    const saved = loadSavedPairData(storageKey);
+    setAnchors(saved.anchors);
+    setOffsetSec(saved.offsetSec);
   }, [storageKey]);
 
   const handleChangeAnchors = (next: Anchor[]) => {
     const sorted = sortAnchors(next);
     setAnchors(sorted);
     if (storageKey) {
-      saveAnchors(storageKey, sorted);
+      savePairData(storageKey, sorted, offsetSec);
+    }
+  };
+
+  const handleChangeOffsetSec = (next: number) => {
+    const rounded = Number(next.toFixed(2));
+    setOffsetSec(rounded);
+    if (storageKey) {
+      savePairData(storageKey, anchors, rounded);
     }
   };
 
@@ -172,6 +199,8 @@ export default function App() {
             reactionFile={reactionFile}
             anchors={anchors}
             onChangeAnchors={handleChangeAnchors}
+            offsetSec={offsetSec}
+            onChangeOffsetSec={handleChangeOffsetSec}
             layout={layout}
             warnings={containerWarnings}
           />
@@ -302,7 +331,8 @@ export default function App() {
                   </span>
                 ) : (
                   <span>
-                    Videos open directly via <code className="font-mono text-zinc-300">URL.createObjectURL</code> and remain 100% offline.
+                    Your videos never leave your device. The first OCR run downloads text-recognition
+                    data.
                   </span>
                 )}
               </div>

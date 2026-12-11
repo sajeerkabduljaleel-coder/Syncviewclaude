@@ -34,6 +34,8 @@ interface PlayerWorkspaceProps {
   reactionFile: File;
   anchors: Anchor[];
   onChangeAnchors: (next: Anchor[]) => void;
+  offsetSec: number;
+  onChangeOffsetSec: (next: number) => void;
   layout: LayoutMode;
   warnings: string[];
 }
@@ -53,6 +55,8 @@ export function PlayerWorkspace({
   reactionFile,
   anchors,
   onChangeAnchors,
+  offsetSec,
+  onChangeOffsetSec,
   layout,
   warnings,
 }: PlayerWorkspaceProps) {
@@ -94,6 +98,12 @@ export function PlayerWorkspace({
   anchorsRef.current = anchors;
   const configRef = useRef(config);
   configRef.current = config;
+  const offsetSecRef = useRef(offsetSec);
+  offsetSecRef.current = offsetSec;
+  const lastSeekRef = useRef<{ timeMs: number; targetSec: number }>({
+    timeMs: -Infinity,
+    targetSec: NaN,
+  });
 
   // Apply volume & mute changes directly to video elements
   useEffect(() => {
@@ -135,7 +145,13 @@ export function PlayerWorkspace({
     setReactionTime(rTime);
     setMovieTime(mTime);
 
-    const action = computeSyncAction(rTime, mTime, anchorsRef.current, configRef.current);
+    const action = computeSyncAction(
+      rTime,
+      mTime,
+      anchorsRef.current,
+      configRef.current,
+      offsetSecRef.current,
+    );
     const clampedTarget = clampToDuration(action.targetMovieTime, movie.duration);
     const isBuf = bufferingRef.current.movie || bufferingRef.current.reaction;
 
@@ -150,18 +166,32 @@ export function PlayerWorkspace({
       return;
     }
 
+    const nowMs = performance.now();
+
     if (action.kind === 'hold') {
       if (!movie.paused) {
         movie.pause();
       }
       movie.playbackRate = 1;
       if (Math.abs(clampedTarget - mTime) > configRef.current.deadbandSec || forceSeek) {
-        movie.currentTime = clampedTarget;
+        const recentlySoughtSameTarget =
+          !forceSeek &&
+          nowMs - lastSeekRef.current.timeMs < 400 &&
+          Math.abs(lastSeekRef.current.targetSec - clampedTarget) <= 0.05;
+        if (!recentlySoughtSameTarget) {
+          movie.currentTime = clampedTarget;
+          lastSeekRef.current = { timeMs: nowMs, targetSec: clampedTarget };
+        }
       }
     } else if (forceSeek || action.kind === 'seek') {
       movie.playbackRate = 1;
-      if (Math.abs(clampedTarget - mTime) > 0.02) {
+      const recentlySoughtSameTarget =
+        !forceSeek &&
+        nowMs - lastSeekRef.current.timeMs < 400 &&
+        Math.abs(lastSeekRef.current.targetSec - clampedTarget) <= 0.05;
+      if (!recentlySoughtSameTarget && Math.abs(clampedTarget - mTime) > 0.02) {
         movie.currentTime = clampedTarget;
+        lastSeekRef.current = { timeMs: nowMs, targetSec: clampedTarget };
       }
       if (wantsPlayRef.current && !reaction.paused && movie.paused && clampedTarget < (movie.duration || Infinity) - 0.1) {
         safePlay(movie);
@@ -278,9 +308,10 @@ export function PlayerWorkspace({
       wantsPlayRef.current = true;
       setIsPlaying(true);
       const mapped = mapReactionToMovie(reaction.currentTime || 0, anchorsRef.current);
-      const targetMovie = clampToDuration(mapped.movieTime, movie.duration);
+      const targetMovie = clampToDuration(mapped.movieTime + offsetSecRef.current, movie.duration);
       if (Math.abs((movie.currentTime || 0) - targetMovie) > configRef.current.deadbandSec) {
         movie.currentTime = targetMovie;
+        lastSeekRef.current = { timeMs: performance.now(), targetSec: targetMovie };
       }
       safePlay(reaction);
       if (mapped.mode !== 'hold') {
@@ -302,9 +333,10 @@ export function PlayerWorkspace({
       setReactionTime(clampedR);
 
       const mapped = mapReactionToMovie(clampedR, anchorsRef.current);
-      const clampedM = clampToDuration(mapped.movieTime, movie.duration);
+      const clampedM = clampToDuration(mapped.movieTime + offsetSecRef.current, movie.duration);
       movie.playbackRate = 1;
       movie.currentTime = clampedM;
+      lastSeekRef.current = { timeMs: performance.now(), targetSec: clampedM };
       setMovieTime(clampedM);
 
       if (wantsPlayRef.current) {
@@ -350,17 +382,22 @@ export function PlayerWorkspace({
 
     const clampedM = clampToDuration(parsed, movie.duration);
     const targetR = clampToDuration(
-      mapMovieToReaction(clampedM, anchorsRef.current),
+      mapMovieToReaction(Math.max(0, clampedM - offsetSecRef.current), anchorsRef.current),
       reaction.duration,
     );
 
     movie.playbackRate = 1;
     movie.currentTime = clampedM;
+    lastSeekRef.current = { timeMs: performance.now(), targetSec: clampedM };
     reaction.currentTime = targetR;
     setMovieTime(clampedM);
     setReactionTime(targetR);
 
     const mapped = mapReactionToMovie(targetR, anchorsRef.current);
+    const mappedWithOffset = clampToDuration(
+      mapped.movieTime + offsetSecRef.current,
+      movie.duration,
+    );
     if (wantsPlayRef.current) {
       safePlay(reaction);
       if (mapped.mode === 'hold') {
@@ -371,8 +408,8 @@ export function PlayerWorkspace({
     }
 
     setDiagnostics({
-      driftMs: Math.round((mapped.movieTime - clampedM) * 1000),
-      mappedMovieTime: mapped.movieTime,
+      driftMs: Math.round((mappedWithOffset - clampedM) * 1000),
+      mappedMovieTime: mappedWithOffset,
       mode: mapped.mode,
       buffering: false,
       movieRate: 1,
@@ -409,10 +446,10 @@ export function PlayerWorkspace({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [togglePlayPause, nudgeReaction]);
 
-  // Re-sync immediately when anchors are edited
+  // Re-sync immediately when anchors or fine-tune offset are edited
   useEffect(() => {
     runSyncStep(true);
-  }, [anchors, runSyncStep]);
+  }, [anchors, offsetSec, runSyncStep]);
 
   const sortedAnchors = sortAnchors(anchors);
   const segments = classifySegments(sortedAnchors);
@@ -864,6 +901,45 @@ export function PlayerWorkspace({
                     {diagnostics.buffering ? 'buffering' : diagnostics.mode}
                   </span>
                 </div>
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-zinc-500 mr-0.5">Fine-tune</span>
+                  <button
+                    type="button"
+                    aria-label="Fine-tune -0.1s"
+                    onClick={() =>
+                      onChangeOffsetSec(Math.round((offsetSec - 0.1) * 10) / 10)
+                    }
+                    className="px-2 py-0.5 text-[11px] font-mono text-zinc-200 bg-[#181d28] hover:bg-[#222838] border border-[#2a3142] rounded transition-colors whitespace-nowrap"
+                  >
+                    -0.1s
+                  </button>
+                  <span
+                    data-testid="fine-tune-offset"
+                    className="font-mono tabular-nums font-medium text-zinc-100 min-w-[3.4rem] text-center"
+                  >
+                    {offsetSec >= 0 ? `+${offsetSec.toFixed(1)}s` : `${offsetSec.toFixed(1)}s`}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Fine-tune +0.1s"
+                    onClick={() =>
+                      onChangeOffsetSec(Math.round((offsetSec + 0.1) * 10) / 10)
+                    }
+                    className="px-2 py-0.5 text-[11px] font-mono text-zinc-200 bg-[#181d28] hover:bg-[#222838] border border-[#2a3142] rounded transition-colors whitespace-nowrap"
+                  >
+                    +0.1s
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Reset fine-tune offset"
+                    disabled={offsetSec === 0}
+                    onClick={() => onChangeOffsetSec(0)}
+                    className="px-2 py-0.5 text-[11px] text-zinc-400 hover:text-zinc-100 disabled:opacity-35 transition-colors whitespace-nowrap"
+                  >
+                    Reset
+                  </button>
+                </div>
               </div>
 
               <button
@@ -959,6 +1035,8 @@ export function PlayerWorkspace({
         <AnchorPanel
           anchors={anchors}
           onChangeAnchors={onChangeAnchors}
+          offsetSec={offsetSec}
+          onChangeOffsetSec={onChangeOffsetSec}
           getCurrentTimes={getCurrentTimes}
           onSeekToReaction={seekReactionTo}
           reactionUrl={reactionUrl}

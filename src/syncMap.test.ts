@@ -7,6 +7,7 @@ import {
   computeSyncAction,
   DEFAULT_SYNC_CONFIG,
   extractTimestampFromOcr,
+  findSecondTickTransition,
   formatTime,
   isRiskyContainer,
   mapMovieToReaction,
@@ -60,7 +61,7 @@ test('skip segment detects movie jump while reaction barely moves', () => {
 
   const inSkip = mapReactionToMovie(60.25, anchors);
   assert.equal(inSkip.mode, 'skip');
-  assert.equal(inSkip.movieTime, 120);
+  assert.equal(inSkip.movieTime, 60.25);
 
   const afterSkip = mapReactionToMovie(90.5, anchors);
   assert.equal(afterSkip.mode, 'playing');
@@ -208,3 +209,151 @@ test('analyzeOcrReadings flags backwards, odd jumps, low confidence, and reading
   assert.equal(holdSeg.endReaction, 15);
   assert.equal(holdSeg.startMovie, 15);
 });
+
+test('analyzeOcrReadings recovers after forward and backward creator skips and emits skip boundary anchors', () => {
+  // Readings every 5s from 0 to 300:
+  // 0..95: movie = r (1:1)
+  // at r=100: +120s forward skip -> movie = r + 120 (220, 225, ..., 315)
+  // at r=200: -60s backward skip -> movie = r + 60 (260, 265, ..., 360)
+  const truth = (r: number) => {
+    if (r < 100) return r;
+    if (r < 200) return r + 120;
+    return r + 60;
+  };
+
+  const raw = [];
+  for (let r = 0; r <= 300; r += 5) {
+    const m = truth(r);
+    raw.push({
+      id: `r-${r}`,
+      reactionTime: r,
+      rawText: formatTime(m),
+      parsedMovieTime: m,
+      confidence: 92,
+    });
+  }
+
+  const analyzed = analyzeOcrReadings(raw, 5);
+  const flaggedCount = analyzed.filter((x) => x.flagged).length;
+  assert.ok(
+    flaggedCount <= 2,
+    `Expected at most 1 flagged reading per skip (<=2 total), got ${flaggedCount}`,
+  );
+
+  const forwardSkipReading = analyzed.find((x) => x.reactionTime === 100);
+  const backwardSkipReading = analyzed.find((x) => x.reactionTime === 200);
+  assert.equal(forwardSkipReading?.included, true);
+  assert.equal(forwardSkipReading?.flagReason, 'Skip detected');
+  assert.equal(backwardSkipReading?.included, true);
+  assert.equal(backwardSkipReading?.flagReason, 'Skip detected');
+
+  const anchors = readingsToAnchors(analyzed);
+  const segs = classifySegments(anchors);
+  const skipSegs = segs.filter((s) => s.type === 'skip');
+  assert.equal(skipSegs.length, 2, 'Expected both forward and backward skips to classify as skip');
+  assert.equal(skipSegs[0].startReaction, 95);
+  assert.equal(skipSegs[0].endReaction, 100);
+  assert.equal(skipSegs[1].startReaction, 195);
+  assert.equal(skipSegs[1].endReaction, 200);
+
+  // Verify mapReactionToMovie stays within 1s of the truth everywhere
+  for (let r = 0; r <= 300; r += 1) {
+    const mapped = mapReactionToMovie(r, anchors);
+    const err = Math.abs(mapped.movieTime - truth(r));
+    assert.ok(
+      err <= 1.0,
+      `Expected mapping within 1s of truth at r=${r}, got ${mapped.movieTime} vs ${truth(r)}`,
+    );
+  }
+});
+
+test('skip segment from (95,95) to (100,220) simulated at 200ms ticks produces at most 1 hard seek', () => {
+  const anchors = [a(0, 0), a(95, 95), a(100, 220), a(150, 270)];
+
+  let movieTime = 95;
+  let playbackRate = 1;
+  let hardSeeks = 0;
+
+  for (let step = 0; step <= 50; step++) {
+    const reactionTime = Number((95 + step * 0.2).toFixed(2));
+    if (step > 0) {
+      movieTime = Number((movieTime + 0.2 * playbackRate).toFixed(4));
+    }
+
+    const action = computeSyncAction(reactionTime, movieTime, anchors, DEFAULT_SYNC_CONFIG);
+    if (action.kind === 'seek') {
+      hardSeeks++;
+      movieTime = action.targetMovieTime;
+      playbackRate = 1;
+    } else if (action.kind === 'nudge') {
+      playbackRate = action.playbackRate;
+    } else {
+      playbackRate = 1;
+    }
+  }
+
+  assert.ok(hardSeeks <= 1, `Expected at most 1 hard seek across skip, got ${hardSeeks}`);
+  assert.equal(hardSeeks, 1, 'Expected exactly 1 hard seek when reaching endReaction=100');
+  assert.ok(
+    Math.abs(movieTime - 225) < 0.05,
+    `Expected movieTime to reach ~225 at r=105, got ${movieTime}`,
+  );
+});
+
+test('findSecondTickTransition, 0.3s anchor thinning tolerance, and fine-tune offsetSec', () => {
+  // Sub-second tick transition: timestamp flips from 41 -> 42 at reactionTime 10.4
+  const samples = [
+    { reactionTime: 9.8, movieTime: 41 },
+    { reactionTime: 10.0, movieTime: 41 },
+    { reactionTime: 10.2, movieTime: 41 },
+    { reactionTime: 10.3, movieTime: 41 },
+    { reactionTime: 10.4, movieTime: 42 },
+    { reactionTime: 10.5, movieTime: 42 },
+    { reactionTime: 10.6, movieTime: 42 },
+  ];
+  const tick = findSecondTickTransition(samples, 10.0);
+  assert.deepEqual(tick, { reactionTime: 10.4, movieTime: 42 });
+
+  // 0.3s thinning tolerance keeps a 0.5s drift point that 0.8s previously dropped
+  const driftedReadings = [
+    {
+      id: '1',
+      reactionTime: 0,
+      rawText: '00:00',
+      parsedMovieTime: 0,
+      confidence: 95,
+      flagged: false,
+      flagReason: null,
+      included: true,
+    },
+    {
+      id: '2',
+      reactionTime: 10,
+      rawText: '00:10.5',
+      parsedMovieTime: 10.5,
+      confidence: 95,
+      flagged: false,
+      flagReason: null,
+      included: true,
+    },
+    {
+      id: '3',
+      reactionTime: 20,
+      rawText: '00:20.5',
+      parsedMovieTime: 20.5,
+      confidence: 95,
+      flagged: false,
+      flagReason: null,
+      included: true,
+    },
+  ];
+  const thinned = readingsToAnchors(driftedReadings);
+  assert.equal(thinned.length, 3, 'Expected 0.5s deviation to be preserved under 0.3s tolerance');
+
+  // Fine-tune offsetSec shifts targetMovieTime in computeSyncAction
+  const offsetAction = computeSyncAction(50, 50, [a(0, 0), a(100, 100)], DEFAULT_SYNC_CONFIG, 0.3);
+  assert.equal(offsetAction.targetMovieTime, 50.3);
+  assert.equal(offsetAction.kind, 'nudge');
+  assert.equal(offsetAction.playbackRate, 1.05);
+});
+

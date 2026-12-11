@@ -21,6 +21,7 @@ import {
 import {
   drawUpscaledCrop,
   type NormalizedRect,
+  refineAnchorsSubSecond,
   type ScanProgress,
   scanReactionTimestamps,
 } from '../ocrScanner';
@@ -28,6 +29,8 @@ import {
 interface AnchorPanelProps {
   anchors: Anchor[];
   onChangeAnchors: (next: Anchor[]) => void;
+  offsetSec: number;
+  onChangeOffsetSec: (next: number) => void;
   getCurrentTimes: () => { reactionTime: number; movieTime: number };
   onSeekToReaction: (reactionTime: number) => void;
   reactionUrl: string;
@@ -39,6 +42,8 @@ interface AnchorPanelProps {
 export function AnchorPanel({
   anchors,
   onChangeAnchors,
+  offsetSec,
+  onChangeOffsetSec,
   getCurrentTimes,
   onSeekToReaction,
   reactionUrl,
@@ -64,6 +69,8 @@ export function AnchorPanel({
   const cropPreviewCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [scanning, setScanning] = useState(false);
+  const [refining, setRefining] = useState(false);
+  const [refineSubSecond, setRefineSubSecond] = useState(true);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [readings, setReadings] = useState<OcrReading[] | null>(null);
@@ -136,6 +143,7 @@ export function AnchorPanel({
       version: 1,
       movieName,
       reactionName,
+      offsetSec,
       anchors: sorted.map(({ reactionTime, movieTime }) => ({
         reactionTime,
         movieTime,
@@ -193,6 +201,13 @@ export function AnchorPanel({
         throw new Error('No valid { reactionTime, movieTime } entries found in JSON.');
       }
       onChangeAnchors(sortAnchors(imported));
+      if (
+        !Array.isArray(parsed) &&
+        typeof parsed?.offsetSec === 'number' &&
+        Number.isFinite(parsed.offsetSec)
+      ) {
+        onChangeOffsetSec(Number(parsed.offsetSec.toFixed(2)));
+      }
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Failed to parse JSON file.');
     }
@@ -359,15 +374,52 @@ export function AnchorPanel({
     );
   };
 
-  const handleAcceptOcrAnchors = () => {
-    if (!readings) return;
+  const handleAcceptOcrAnchors = async () => {
+    if (!readings || scanning || refining) return;
     const generated = readingsToAnchors(readings);
     if (generated.length === 0) {
       setScanError('Select at least one valid reading before accepting.');
       return;
     }
-    onChangeAnchors(sortAnchors(generated));
-    setOcrOpen(false);
+
+    if (!refineSubSecond || !cropRect || cropRect.width < 0.01 || cropRect.height < 0.01) {
+      onChangeAnchors(sortAnchors(generated));
+      setOcrOpen(false);
+      return;
+    }
+
+    setScanError(null);
+    setRefining(true);
+    setScanProgress({
+      phase: 'refine',
+      current: 0,
+      total: generated.length,
+      percent: 0,
+      reactionTime: generated[0].reactionTime,
+      lastText: 'Starting…',
+    });
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const refined = await refineAnchorsSubSecond({
+        reactionUrl,
+        rect: cropRect,
+        anchors: generated,
+        signal: controller.signal,
+        onProgress: (p) => setScanProgress(p),
+      });
+      if (!controller.signal.aborted) {
+        onChangeAnchors(sortAnchors(refined));
+        setOcrOpen(false);
+      }
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Sub-second refinement failed.');
+    } finally {
+      setRefining(false);
+      abortControllerRef.current = null;
+    }
   };
 
   const segmentTypeAfterAnchor = (index: number) => {
@@ -669,13 +721,24 @@ export function AnchorPanel({
                       min={1}
                       max={60}
                       value={intervalSec}
-                      disabled={scanning}
+                      disabled={scanning || refining}
                       onChange={(e) => setIntervalSec(Math.max(1, Number(e.target.value) || 5))}
                       className="mt-1.5 w-full px-2.5 py-1.5 text-sm font-mono tabular-nums bg-[#12151c] border border-[#2a3142] rounded text-zinc-100 focus:outline-none focus:border-sky-400"
                     />
                   </div>
 
-                  {!scanning ? (
+                  <label className="flex items-start gap-2 text-xs text-zinc-300 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={refineSubSecond}
+                      disabled={scanning || refining}
+                      onChange={(e) => setRefineSubSecond(e.target.checked)}
+                      className="mt-0.5 accent-sky-400"
+                    />
+                    <span>Refine to sub-second accuracy</span>
+                  </label>
+
+                  {!(scanning || refining) ? (
                     <button
                       type="button"
                       onClick={handleStartOcrScan}
@@ -690,7 +753,7 @@ export function AnchorPanel({
                       onClick={handleCancelScan}
                       className="w-full py-2 px-3 text-xs font-semibold text-rose-100 bg-rose-600 hover:bg-rose-500 rounded-md transition-colors whitespace-nowrap"
                     >
-                      Cancel Scan
+                      {refining ? 'Cancel Refinement' : 'Cancel Scan'}
                     </button>
                   )}
                 </div>
@@ -701,7 +764,8 @@ export function AnchorPanel({
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-xs text-zinc-300 font-mono tabular-nums">
                     <span>
-                      Scanning frame {scanProgress.current} / {scanProgress.total} (
+                      {scanProgress.phase === 'refine' ? 'Refining anchor' : 'Scanning frame'}{' '}
+                      {scanProgress.current} / {scanProgress.total} (
                       {formatTime(scanProgress.reactionTime)}) · OCR: {scanProgress.lastText}
                     </span>
                     <span>{scanProgress.percent}%</span>
@@ -779,7 +843,9 @@ export function AnchorPanel({
                               {Math.round(r.confidence)}%
                             </td>
                             <td className="py-1.5 px-3 font-sans">
-                              {r.flagReason ? (
+                              {r.isSkipEdge ? (
+                                <span className="text-sky-400">{r.flagReason}</span>
+                              ) : r.flagReason ? (
                                 <span className="text-amber-400">{r.flagReason}</span>
                               ) : (
                                 <span className="text-emerald-400">OK</span>
@@ -807,12 +873,12 @@ export function AnchorPanel({
               </button>
               <button
                 type="button"
-                disabled={!readings || scanning}
+                disabled={!readings || scanning || refining}
                 onClick={handleAcceptOcrAnchors}
                 className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-zinc-950 bg-sky-400 hover:bg-sky-300 disabled:opacity-40 rounded-md whitespace-nowrap"
               >
                 <Check className="w-3.5 h-3.5" />
-                Accept Anchors
+                {refining ? 'Refining…' : 'Accept Anchors'}
               </button>
             </div>
           </div>

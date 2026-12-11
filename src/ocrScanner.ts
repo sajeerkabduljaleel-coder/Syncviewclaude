@@ -1,7 +1,10 @@
 import { createWorker, PSM } from 'tesseract.js';
 import {
+  type Anchor,
   analyzeOcrReadings,
+  classifySegments,
   extractTimestampFromOcr,
+  findSecondTickTransition,
   type OcrReading,
 } from './syncMap';
 
@@ -13,6 +16,7 @@ export interface NormalizedRect {
 }
 
 export interface ScanProgress {
+  phase?: 'scan' | 'refine';
   current: number;
   total: number;
   percent: number;
@@ -24,6 +28,14 @@ export interface ScanOptions {
   reactionUrl: string;
   rect: NormalizedRect;
   intervalSec: number;
+  signal?: AbortSignal;
+  onProgress?: (progress: ScanProgress) => void;
+}
+
+export interface RefineOptions {
+  reactionUrl: string;
+  rect: NormalizedRect;
+  anchors: Anchor[];
   signal?: AbortSignal;
   onProgress?: (progress: ScanProgress) => void;
 }
@@ -192,6 +204,7 @@ export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrR
       });
 
       onProgress?.({
+        phase: 'scan',
         current: i + 1,
         total: timestamps.length,
         percent: Math.round(((i + 1) / timestamps.length) * 100),
@@ -201,6 +214,129 @@ export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrR
     }
 
     return analyzeOcrReadings(rawReadings, intervalSec);
+  } finally {
+    if (worker) {
+      try {
+        await worker.terminate();
+      } catch {
+        // Ignore worker termination errors
+      }
+    }
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  }
+}
+
+export async function refineAnchorsSubSecond(options: RefineOptions): Promise<Anchor[]> {
+  const { reactionUrl, rect, anchors, signal, onProgress } = options;
+  if (anchors.length === 0) return [];
+
+  const video = document.createElement('video');
+  video.muted = true;
+  video.playsInline = true;
+  video.preload = 'auto';
+  video.crossOrigin = 'anonymous';
+  video.src = reactionUrl;
+
+  const canvas = document.createElement('canvas');
+  let worker: Awaited<ReturnType<typeof createWorker>> | null = null;
+
+  try {
+    if (video.readyState < 1) {
+      await waitForEvent(video, 'loadedmetadata', 10000);
+    }
+
+    const duration = video.duration;
+    if (!Number.isFinite(duration) || duration <= 0 || video.videoWidth === 0) {
+      return anchors;
+    }
+
+    worker = await createWorker('eng');
+    await worker.setParameters({
+      tessedit_char_whitelist: '0123456789:',
+      tessedit_pageseg_mode: PSM.SINGLE_LINE,
+    });
+
+    // Identify hold anchor indices so we never break equal movieTime pairs on holds
+    const segments = classifySegments(anchors);
+    const holdAnchorIndices = new Set<number>();
+    for (const seg of segments) {
+      if (seg.type === 'hold') {
+        holdAnchorIndices.add(seg.index);
+        holdAnchorIndices.add(seg.index + 1);
+      }
+    }
+
+    const refined: Anchor[] = [...anchors];
+    const totalAnchors = anchors.length;
+
+    for (let idx = 0; idx < totalAnchors; idx++) {
+      if (signal?.aborted) break;
+
+      const anchor = anchors[idx];
+      if (holdAnchorIndices.has(idx)) {
+        onProgress?.({
+          phase: 'refine',
+          current: idx + 1,
+          total: totalAnchors,
+          percent: Math.round(((idx + 1) / totalAnchors) * 100),
+          reactionTime: anchor.reactionTime,
+          lastText: 'hold kept',
+        });
+        continue;
+      }
+
+      const startT = Math.max(0, anchor.reactionTime - 1);
+      const endT = Math.min(Math.max(0, duration - 0.05), anchor.reactionTime + 1);
+      const samples: Array<{ reactionTime: number; movieTime: number | null }> = [];
+      let lastText = '—';
+
+      for (let t = startT; t <= endT + 0.001; t += 0.1) {
+        if (signal?.aborted) break;
+        const clampedT = Number(Math.min(endT, t).toFixed(2));
+
+        if (Math.abs(video.currentTime - clampedT) > 0.005) {
+          video.currentTime = clampedT;
+          await waitForEvent(video, 'seeked', 8000);
+        } else if (video.readyState < 2) {
+          await waitForEvent(video, 'loadeddata', 8000);
+        }
+
+        if (signal?.aborted) break;
+
+        drawUpscaledCrop(video, rect, canvas);
+        const res = await worker.recognize(canvas);
+        const rawText = (res.data.text || '').trim().replace(/\s+/g, '');
+        const parsedMovieTime = extractTimestampFromOcr(rawText);
+        if (rawText) lastText = rawText;
+
+        samples.push({
+          reactionTime: clampedT,
+          movieTime: parsedMovieTime,
+        });
+      }
+
+      const transition = findSecondTickTransition(samples, anchor.reactionTime);
+      if (transition) {
+        refined[idx] = {
+          ...anchor,
+          reactionTime: transition.reactionTime,
+          movieTime: transition.movieTime,
+        };
+      }
+
+      onProgress?.({
+        phase: 'refine',
+        current: idx + 1,
+        total: totalAnchors,
+        percent: Math.round(((idx + 1) / totalAnchors) * 100),
+        reactionTime: refined[idx].reactionTime,
+        lastText,
+      });
+    }
+
+    return refined;
   } finally {
     if (worker) {
       try {
