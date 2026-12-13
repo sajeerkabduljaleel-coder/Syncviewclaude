@@ -23,14 +23,27 @@ import {
   type NormalizedRect,
   refineAnchorsSubSecond,
   type ScanProgress,
-  scanReactionTimestamps,
+  scanReactionRawSamples,
 } from '../ocrScanner';
+import {
+  convertAndAnalyzeSeriesOcr,
+  type EpisodeBoundary,
+  globalToLocal,
+  type RawOcrSample,
+  sanitizeStageOverlay,
+  type StageOverlayConfig,
+  type TimestampMode,
+} from '../movieTimeline';
 
 interface AnchorPanelProps {
   anchors: Anchor[];
   onChangeAnchors: (next: Anchor[]) => void;
   offsetSec: number;
   onChangeOffsetSec: (next: number) => void;
+  stageOverlay: StageOverlayConfig;
+  onChangeStageOverlay: (next: StageOverlayConfig) => void;
+  episodeDurations: number[];
+  episodeCount: number;
   getCurrentTimes: () => { reactionTime: number; movieTime: number };
   onSeekToReaction: (reactionTime: number) => void;
   reactionUrl: string;
@@ -44,6 +57,10 @@ export function AnchorPanel({
   onChangeAnchors,
   offsetSec,
   onChangeOffsetSec,
+  stageOverlay,
+  onChangeStageOverlay,
+  episodeDurations,
+  episodeCount,
   getCurrentTimes,
   onSeekToReaction,
   reactionUrl,
@@ -61,6 +78,7 @@ export function AnchorPanel({
   const [ocrOpen, setOcrOpen] = useState(false);
   const [sampleTime, setSampleTime] = useState(0);
   const [intervalSec, setIntervalSec] = useState(5);
+  const [timestampMode, setTimestampMode] = useState<TimestampMode>('auto');
   const [cropRect, setCropRect] = useState<NormalizedRect | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -73,6 +91,9 @@ export function AnchorPanel({
   const [refineSubSecond, setRefineSubSecond] = useState(true);
   const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [rawSamples, setRawSamples] = useState<RawOcrSample[] | null>(null);
+  const [detectedBoundaries, setDetectedBoundaries] = useState<EpisodeBoundary[]>([]);
+  const [effectiveOcrMode, setEffectiveOcrMode] = useState<'resets' | 'continuous'>('continuous');
   const [readings, setReadings] = useState<OcrReading[] | null>(null);
   const [readingInputs, setReadingInputs] = useState<Record<string, string>>({});
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -144,6 +165,7 @@ export function AnchorPanel({
       movieName,
       reactionName,
       offsetSec,
+      stageOverlay,
       anchors: sorted.map(({ reactionTime, movieTime }) => ({
         reactionTime,
         movieTime,
@@ -208,6 +230,9 @@ export function AnchorPanel({
       ) {
         onChangeOffsetSec(Number(parsed.offsetSec.toFixed(2)));
       }
+      if (!Array.isArray(parsed) && parsed?.stageOverlay && typeof parsed.stageOverlay === 'object') {
+        onChangeStageOverlay(sanitizeStageOverlay(parsed.stageOverlay));
+      }
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Failed to parse JSON file.');
     }
@@ -260,6 +285,8 @@ export function AnchorPanel({
     setSampleTime(reactionTime);
     setScanError(null);
     setScanProgress(null);
+    setRawSamples(null);
+    setDetectedBoundaries([]);
     setReadings(null);
   }, [ocrOpen]);
 
@@ -307,6 +334,30 @@ export function AnchorPanel({
     dragStartRef.current = null;
   };
 
+  const applySeriesAnalysis = (samples: RawOcrSample[], mode: TimestampMode) => {
+    const analyzed = convertAndAnalyzeSeriesOcr(
+      samples,
+      episodeDurations,
+      intervalSec,
+      mode,
+    );
+    setEffectiveOcrMode(analyzed.effectiveMode);
+    setDetectedBoundaries(analyzed.boundaries);
+    setReadings(analyzed.readings);
+    const drafts: Record<string, string> = {};
+    for (const r of analyzed.readings) {
+      drafts[r.id] = r.parsedMovieTime !== null ? formatTime(r.parsedMovieTime) : r.rawText;
+    }
+    setReadingInputs(drafts);
+  };
+
+  const handleTimestampModeChange = (nextMode: TimestampMode) => {
+    setTimestampMode(nextMode);
+    if (rawSamples) {
+      applySeriesAnalysis(rawSamples, nextMode);
+    }
+  };
+
   const handleStartOcrScan = async () => {
     if (!cropRect || cropRect.width < 0.01 || cropRect.height < 0.01) {
       setScanError('Draw a rectangle over the burned-in timestamp first.');
@@ -314,6 +365,8 @@ export function AnchorPanel({
     }
     setScanError(null);
     setScanning(true);
+    setRawSamples(null);
+    setDetectedBoundaries([]);
     setReadings(null);
     setScanProgress({ current: 0, total: 1, percent: 0, reactionTime: 0, lastText: 'Starting…' });
 
@@ -321,19 +374,15 @@ export function AnchorPanel({
     abortControllerRef.current = controller;
 
     try {
-      const results = await scanReactionTimestamps({
+      const samples = await scanReactionRawSamples({
         reactionUrl,
         rect: cropRect,
         intervalSec,
         signal: controller.signal,
         onProgress: (p) => setScanProgress(p),
       });
-      setReadings(results);
-      const drafts: Record<string, string> = {};
-      for (const r of results) {
-        drafts[r.id] = r.parsedMovieTime !== null ? formatTime(r.parsedMovieTime) : r.rawText;
-      }
-      setReadingInputs(drafts);
+      setRawSamples(samples);
+      applySeriesAnalysis(samples, timestampMode);
     } catch (err) {
       setScanError(err instanceof Error ? err.message : 'OCR scan failed.');
     } finally {
@@ -407,6 +456,8 @@ export function AnchorPanel({
         reactionUrl,
         rect: cropRect,
         anchors: generated,
+        episodeDurations,
+        timestampResetsPerEpisode: effectiveOcrMode === 'resets',
         signal: controller.signal,
         onProgress: (p) => setScanProgress(p),
       });
@@ -556,21 +607,31 @@ export function AnchorPanel({
                       />
                     </td>
                     <td className="py-2 px-1.5">
-                      <input
-                        type="text"
-                        aria-label={`Anchor ${idx + 1} movie time`}
-                        value={draft ? draft.movie : formatTime(anchor.movieTime, true)}
-                        onChange={(e) => startOrUpdateDraft(anchor, 'movie', e.target.value)}
-                        onBlur={() => commitDraft(anchor)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.currentTarget.blur();
-                          }
-                        }}
-                        className={`w-[84px] px-1.5 py-1 rounded bg-[#0c0e13] border text-zinc-100 focus:outline-none focus:border-sky-400 ${
-                          draft?.invalid ? 'border-rose-500' : 'border-[#232937]'
-                        }`}
-                      />
+                      <div className="flex items-center gap-1">
+                        {episodeCount > 1 && (
+                          <span
+                            data-testid={`anchor-ep-${idx}`}
+                            className="text-[11px] font-mono text-sky-400 shrink-0"
+                          >
+                            E{globalToLocal(anchor.movieTime, episodeDurations).index + 1}
+                          </span>
+                        )}
+                        <input
+                          type="text"
+                          aria-label={`Anchor ${idx + 1} movie time`}
+                          value={draft ? draft.movie : formatTime(anchor.movieTime, true)}
+                          onChange={(e) => startOrUpdateDraft(anchor, 'movie', e.target.value)}
+                          onBlur={() => commitDraft(anchor)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.currentTarget.blur();
+                            }
+                          }}
+                          className={`w-[80px] px-1.5 py-1 rounded bg-[#0c0e13] border text-zinc-100 focus:outline-none focus:border-sky-400 ${
+                            draft?.invalid ? 'border-rose-500' : 'border-[#232937]'
+                          }`}
+                        />
+                      </div>
                     </td>
                     <td className="py-2 px-2 font-sans text-[11px]">
                       {nextType === 'hold' && (
@@ -727,6 +788,28 @@ export function AnchorPanel({
                     />
                   </div>
 
+                  <div>
+                    <label
+                      htmlFor="ocr-timestamp-mode"
+                      className="block text-xs font-medium text-zinc-300"
+                    >
+                      Timestamp mode
+                    </label>
+                    <select
+                      id="ocr-timestamp-mode"
+                      value={timestampMode}
+                      disabled={scanning || refining}
+                      onChange={(e) =>
+                        handleTimestampModeChange(e.target.value as TimestampMode)
+                      }
+                      className="mt-1.5 w-full px-2.5 py-1.5 text-xs bg-[#12151c] border border-[#2a3142] rounded text-zinc-100 focus:outline-none focus:border-sky-400"
+                    >
+                      <option value="auto">Auto</option>
+                      <option value="resets">Resets each episode</option>
+                      <option value="continuous">Continuous</option>
+                    </select>
+                  </div>
+
                   <label className="flex items-start gap-2 text-xs text-zinc-300 cursor-pointer select-none">
                     <input
                       type="checkbox"
@@ -786,6 +869,14 @@ export function AnchorPanel({
                 >
                   <AlertTriangle className="w-4 h-4 shrink-0 text-rose-400" />
                   <span>{scanError}</span>
+                </div>
+              )}
+
+              {detectedBoundaries.length > 0 && (
+                <div className="px-3 py-2 text-xs text-sky-200 bg-sky-950/40 border border-sky-500/35 rounded-md font-mono tabular-nums">
+                  {detectedBoundaries
+                    .map((b) => `Detected episode change at ${formatTime(b.reactionTime)}`)
+                    .join(' · ')}
                 </div>
               )}
 

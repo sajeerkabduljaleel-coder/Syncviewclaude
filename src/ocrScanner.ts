@@ -7,6 +7,7 @@ import {
   findSecondTickTransition,
   type OcrReading,
 } from './syncMap';
+import { globalToLocal, localToGlobal, type RawOcrSample } from './movieTimeline';
 
 export interface NormalizedRect {
   x: number; // 0..1
@@ -36,6 +37,8 @@ export interface RefineOptions {
   reactionUrl: string;
   rect: NormalizedRect;
   anchors: Anchor[];
+  episodeDurations?: number[];
+  timestampResetsPerEpisode?: boolean;
   signal?: AbortSignal;
   onProgress?: (progress: ScanProgress) => void;
 }
@@ -126,7 +129,7 @@ export function drawUpscaledCrop(
   ctx.putImageData(imgData, 0, 0);
 }
 
-export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrReading[]> {
+export async function scanReactionRawSamples(options: ScanOptions): Promise<RawOcrSample[]> {
   const { reactionUrl, rect, signal, onProgress } = options;
   const intervalSec = Math.max(1, Math.min(120, options.intervalSec));
 
@@ -164,13 +167,7 @@ export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrR
       tessedit_pageseg_mode: PSM.SINGLE_LINE,
     });
 
-    const rawReadings: Array<{
-      id: string;
-      reactionTime: number;
-      rawText: string;
-      parsedMovieTime: number | null;
-      confidence: number;
-    }> = [];
+    const rawReadings: RawOcrSample[] = [];
 
     for (let i = 0; i < timestamps.length; i++) {
       if (signal?.aborted) {
@@ -213,7 +210,7 @@ export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrR
       });
     }
 
-    return analyzeOcrReadings(rawReadings, intervalSec);
+    return rawReadings;
   } finally {
     if (worker) {
       try {
@@ -226,6 +223,12 @@ export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrR
     video.removeAttribute('src');
     video.load();
   }
+}
+
+export async function scanReactionTimestamps(options: ScanOptions): Promise<OcrReading[]> {
+  const intervalSec = Math.max(1, Math.min(120, options.intervalSec));
+  const rawReadings = await scanReactionRawSamples(options);
+  return analyzeOcrReadings(rawReadings, intervalSec);
 }
 
 export async function refineAnchorsSubSecond(options: RefineOptions): Promise<Anchor[]> {
@@ -319,10 +322,22 @@ export async function refineAnchorsSubSecond(options: RefineOptions): Promise<An
 
       const transition = findSecondTickTransition(samples, anchor.reactionTime);
       if (transition) {
+        let globalMovieTime = transition.movieTime;
+        if (
+          options.timestampResetsPerEpisode &&
+          options.episodeDurations &&
+          options.episodeDurations.length > 1
+        ) {
+          const ep = globalToLocal(anchor.movieTime, options.episodeDurations);
+          const epOffset = localToGlobal(ep.index, 0, options.episodeDurations);
+          if (epOffset > 0 && Math.abs(anchor.movieTime - (epOffset + transition.movieTime)) < 10) {
+            globalMovieTime = Number((epOffset + transition.movieTime).toFixed(2));
+          }
+        }
         refined[idx] = {
           ...anchor,
           reactionTime: transition.reactionTime,
-          movieTime: transition.movieTime,
+          movieTime: globalMovieTime,
         };
       }
 
